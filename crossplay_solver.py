@@ -3,6 +3,7 @@
 
 Usage: python3 crossplay_solver.py board.txt RACK [--top 15] [--defend N] [--cap N] [--no-swap]
                                    [--final N] [--last-move] [--lookahead N]
+                                   [--playout N] [--margin N] [--empty-margin N]
 
 board.txt: 15 lines of 15 chars. '.' = empty, UPPERCASE = tile, lowercase = blank tile.
 RACK: your letters, '?' for a blank. The NWL2023 word list is downloaded from GitHub if missing.
@@ -26,8 +27,14 @@ the opponent has had their final turn), so moves rank by score alone and no repl
 over N deals: the opponent gets 7 unseen tiles and makes their top-scoring reply, I draw my
 replacement tiles and make my top-scoring next play. Moves are listed by net = score - their reply
 + my next play - turn cost. The same deals are used for every move, and each line shows how far it
-is behind the top move with the standard error of that gap. This is the only part of the solver
-that looks at my own next turn; the leave value is not used in it.
+is behind the top move with the standard error of that gap. Together with --playout, this is the
+only part of the solver that looks at my own later turns; the leave value is not used in either.
+--playout N (bag of 1 to 20): after the defense check, play each checked move out to the end of the
+game over N deals. Both sides take their top-scoring play, except that a player empties the bag
+when that costs at most --empty-margin points (default 15), and the end-of-game rule is played out
+(once the bag is empty, each player gets one final turn). Moves are listed by gain = my points from
+here on - theirs, or, with --margin (my score minus theirs now), by chance to win. It turns on
+--defend 8 if --defend is not given. It replaces the turn cost, which is rough with a low bag.
 """
 import argparse
 from collections import Counter
@@ -790,6 +797,100 @@ def lookahead(board, moves, unseen, words, bag, deals=100, seed=1):
     return out
 
 
+def playout(board, moves, rack, unseen, words, deals=500, empty_margin=15, seed=1, max_turns=40):
+    """Play each move out to the end of the game over `deals` deals. Each deal shuffles the unseen
+    tiles: the first 7 are the opponent's rack and the rest are the bag, in draw order, so every
+    move meets the same deals. After my move both sides take their top-scoring play, except that a
+    player takes the best play that empties the bag when it scores at most `empty_margin` less than
+    their top play. Once the bag is empty, each player gets one final turn (the other player, then
+    the one who emptied it). A swap puts the swapped tiles back in the bag after drawing, and the
+    bag is reshuffled the same way for every swap. A player with no play passes.
+    Returns one dict per move: gains (per deal: my move's score + my later plays - their plays),
+    mine and theirs (average later points), last (share of deals where I get the last turn)."""
+    import random
+    rng = random.Random(seed)
+    tiles = sorted(unseen.elements())
+    shuffles = []
+    for _ in range(deals):
+        p = tiles[:]
+        rng.shuffle(p)
+        shuffles.append(p)
+
+    def used(m):
+        return Counter(ch if ch.isupper() else "?" for ch in m["tiles"].values())
+
+    def pick(b, rk, bag_left):
+        s = "".join(rk.elements())
+        best = solve(b, s, words, best=True)
+        m = best[0] if best else None
+        if empty_margin >= 0 and 0 < bag_left <= 7 and (m is None or len(m["tiles"]) < bag_left):
+            top = [None, None]  # best play that empties the bag: score, ref
+
+            def sink(score, real, blanks, ref):
+                if len(ref[4]) >= bag_left and (top[0] is None or score > top[0]):
+                    top[0], top[1] = score, ref
+            solve(b, s, words, sink=sink)
+            if top[0] is not None and (m is None or top[0] >= m["score"] - empty_margin):
+                m = _reply_move(b, top[0], top[1])
+                # a blank keeps its lowercase letter, so the rack loses a '?' (see `used`)
+                if top[1] is not None:
+                    real = Counter(ch for ch in m["tiles"].values())
+                    short = +(real - rk)
+                    if short:
+                        for (r, c), ch in list(m["tiles"].items()):
+                            if short[ch] > 0:
+                                m["tiles"][(r, c)] = ch.lower()
+                                short[ch] -= 1
+        return m
+
+    out = []
+    for mv in moves:
+        gains, mine_tot, theirs_tot, last = [], 0, 0, 0
+        for i, p in enumerate(shuffles):
+            b = apply_move(board, mv)
+            racks = {"me": Counter(rack.upper()) - (Counter(mv["swap"]) if "swap" in mv
+                                                    else used(mv)),
+                     "them": Counter(p[:7])}
+            bag = list(p[7:])
+            k = min(len(mv["swap"]) if "swap" in mv else len(mv["tiles"]), len(bag))
+            racks["me"] += Counter(bag[:k])
+            bag = bag[k:]
+            if "swap" in mv:
+                bag += list(mv["swap"])
+                random.Random(seed * 100003 + i).shuffle(bag)
+            pts = {"me": mv["score"], "them": 0}
+            left = 2 if not bag else None  # turns left once the bag is empty
+            emptier = "me" if not bag else None
+            mover, passes, turns = "them", 0, 0
+            while (left is None or left > 0) and turns < max_turns:
+                turns += 1
+                m = pick(b, racks[mover], len(bag))
+                if m:
+                    passes = 0
+                    pts[mover] += m["score"]
+                    b = apply_move(b, m)
+                    racks[mover] -= used(m)
+                    d = min(len(m["tiles"]), len(bag))
+                    racks[mover] += Counter(bag[:d])
+                    bag = bag[d:]
+                else:
+                    passes += 1
+                    if passes >= 2 and left is None:
+                        break  # neither side can play
+                if left is not None:
+                    left -= 1
+                elif not bag:
+                    left, emptier = 2, mover
+                mover = "me" if mover == "them" else "them"
+            gains.append(pts["me"] - pts["them"])
+            mine_tot += pts["me"] - mv["score"]
+            theirs_tot += pts["them"]
+            last += emptier == "me"
+        out.append(dict(gains=gains, mine=mine_tot / deals, theirs=theirs_tot / deals,
+                        last=last / deals))
+    return out
+
+
 def swap_moves(rack, bag, best=3):
     """The `best` swaps by leave value of the tiles kept."""
     from itertools import combinations
@@ -850,9 +951,22 @@ def main():
                     help="after the defense check, play each checked move three turns deep over N "
                          "deals (their top reply, then my top next play) and list by net; needs a "
                          "bag of 8 or more; turns on --defend 4 if --defend is not given")
+    ap.add_argument("--playout", type=int, default=0,
+                    help="after the defense check, play each checked move out to the end of the "
+                         "game over N deals and list by average gain (or by chance to win with "
+                         "--margin); needs a bag of 1 to 20; turns on --defend 8 if --defend is "
+                         "not given")
+    ap.add_argument("--margin", type=int, default=None,
+                    help="with --playout: my score minus the opponent's before this move, so the "
+                         "playout can report the chance to win")
+    ap.add_argument("--empty-margin", type=int, default=15,
+                    help="with --playout: a player empties the bag when that costs at most this "
+                         "many points against their top play (default 15; -1 = always top score)")
     a = ap.parse_args()
     if a.lookahead > 0 and not a.defend and not a.last_move:
         a.defend = 4
+    if a.playout > 0 and not a.defend and not a.last_move:
+        a.defend = 8
     global TRIE_CACHE
     TRIE_CACHE = a.words + ".trie.pkl"
     words = load_words(a.words)
@@ -983,6 +1097,40 @@ def main():
                       f"leave {m['leave'] or '-':<7} | their reply {lk['reply']:.1f} "
                       f"(on 2W/3W {lk['reply_prem']:.0%}) | my next {lk['next']:.1f} "
                       f"(on 2W/3W {lk['next_prem']:.0%}){tc} | {gap}")
+        if a.playout > 0 and not 0 < bag <= 20:
+            print(f"\nplayout skipped: it needs a bag of 1 to 20 (the bag holds {bag})")
+        elif a.playout > 0:
+            n = a.playout
+            res = playout(board, [row[2] for row in rows], a.rack, unseen, words, n,
+                          a.empty_margin)
+            table = []
+            for row, r in zip(rows, res):
+                g = r["gains"]
+                win = None
+                if a.margin is not None:
+                    win = sum((a.margin + x > 0) + 0.5 * (a.margin + x == 0) for x in g) / n
+                table.append((win, sum(g) / n, row[2], r))
+            table.sort(key=lambda t: (-(t[0] if t[0] is not None else 0), -t[1]))
+            top_g = table[0][3]["gains"]
+            rule = ("always take their top score" if a.empty_margin < 0 else
+                    f"take their top score, but empty the bag when that costs at most "
+                    f"{a.empty_margin} points")
+            print(f"\nplayout to the end of the game, {n} deals (the same deals for every move): "
+                  f"both sides {rule}. gain = my score from here on - theirs"
+                  + (f"; win uses a starting margin of {a.margin:+d}" if a.margin is not None
+                     else ""))
+            for win, gain, m, r in table:
+                if r["gains"] is top_g:
+                    gap = "top"
+                else:
+                    d = [x - y for x, y in zip(top_g, r["gains"])]
+                    mean = sum(d) / n
+                    se = (sum((x - mean) ** 2 for x in d) / max(1, n - 1) / n) ** 0.5
+                    gap = f"gain behind top by {mean:.1f} +/- {se:.1f}"
+                wt = f"win {win:4.0%} | " if win is not None else ""
+                print(f"{wt}gain {gain:+6.1f}  {m['word']:<10} {m['score']:3d} {where(m)} "
+                      f"leave {m['leave'] or '-':<7} | my later plays {r['mine']:.1f}, "
+                      f"theirs {r['theirs']:.1f} | I get the last turn {r['last']:.0%} | {gap}")
 
 
 if __name__ == "__main__":

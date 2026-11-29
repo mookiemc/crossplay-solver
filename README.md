@@ -5,7 +5,7 @@ Move finder for NYT Crossplay.
 ```
 curl -sSLO https://raw.githubusercontent.com/mookiemc/crossplay-solver/main/crossplay_solver.py
 python3 crossplay_solver.py board.txt RACK --top 10 [--defend 8] [--final 80] [--last-move]
-                                   [--lookahead 100]
+                                   [--lookahead 100] [--playout 300 --margin 30]
 ```
 
 `board.txt` is 15 lines of 15 characters: `.` empty, CAPITAL tile, lowercase blank.
@@ -25,3 +25,12 @@ draw your replacement tiles and make your top-scoring next play. Moves are liste
 net = score - their reply + your next play - turn cost. Every move meets the same deals, and each
 line shows how far it is behind the top move with the standard error of that gap. It sets
 `--defend 4` when `--defend` is not given.
+
+`--playout N` (bag of 1 to 20): after the defense check, each checked move is played out to the end
+of the game over N deals. Both sides take their top-scoring play, except that a player empties the
+bag when that costs at most `--empty-margin` points against their top play (default 15; -1 means
+always take the top score). The end-of-game rule is played out: once the bag is empty, each player
+gets one final turn, so the player who empties it gets the last turn. Moves are listed by
+gain = your points from here on - theirs, or, with `--margin` (your score minus theirs now), by
+chance to win. Each line also shows how often you get the last turn. It sets `--defend 8` when
+`--defend` is not given. With the bag at 7, 300 deals on 9 moves take about 90 seconds.
