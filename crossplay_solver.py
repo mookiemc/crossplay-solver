@@ -29,6 +29,8 @@ replacement tiles and make my top-scoring next play. Moves are listed by net = s
 + my next play - turn cost. The same deals are used for every move, and each line shows how far it
 is behind the top move with the standard error of that gap. Together with --playout, this is the
 only part of the solver that looks at my own later turns; the leave value is not used in either.
+With --margin, each lookahead line also shows how often I'm ahead after those three turns: an
+average can hide a gamble (a sure 60 now against a next turn that is a bingo only some of the time).
 --playout N (bag of 1 to 20): after the defense check, play each checked move out to the end of the
 game over N deals. Both sides take their top-scoring play, except that a player empties the bag
 when that costs at most --empty-margin points (default 15), and the end-of-game rule is played out
@@ -957,8 +959,9 @@ def main():
                          "--margin); needs a bag of 1 to 20; turns on --defend 8 if --defend is "
                          "not given")
     ap.add_argument("--margin", type=int, default=None,
-                    help="with --playout: my score minus the opponent's before this move, so the "
-                         "playout can report the chance to win")
+                    help="my score minus the opponent's before this move: with --playout, the "
+                         "playout reports the chance to win; with --lookahead, each line also "
+                         "shows how often I'm ahead after the three turns")
     ap.add_argument("--empty-margin", type=int, default=15,
                     help="with --playout: a player empties the bag when that costs at most this "
                          "many points against their top play (default 15; -1 = always top score)")
@@ -1093,10 +1096,17 @@ def main():
                     se = (sum((x - mean) ** 2 for x in d) / max(1, n - 1) / n) ** 0.5
                     gap = f"behind top by {mean:.1f} +/- {se:.1f}"
                 tc = f" | turn cost {cost:.1f}" if cost else ""
+                ahead = ""
+                if a.margin is not None:
+                    # share of deals where I'm ahead after the three turns (a tie counts half);
+                    # the turn cost is an average charge, not a per-deal one, so it is left out
+                    sides = [a.margin + m["score"] + x for x in lk["nets"]]
+                    share = sum((y > 0) + 0.5 * (y == 0) for y in sides) / n
+                    ahead = f" | ahead after 3 turns {share:.0%}"
                 print(f"net {net:6.1f}  {m['word']:<10} {m['score']:3d} {where(m)} "
                       f"leave {m['leave'] or '-':<7} | their reply {lk['reply']:.1f} "
                       f"(on 2W/3W {lk['reply_prem']:.0%}) | my next {lk['next']:.1f} "
-                      f"(on 2W/3W {lk['next_prem']:.0%}){tc} | {gap}")
+                      f"(on 2W/3W {lk['next_prem']:.0%}){tc}{ahead} | {gap}")
         if a.playout > 0 and not 0 < bag <= 20:
             print(f"\nplayout skipped: it needs a bag of 1 to 20 (the bag holds {bag})")
         elif a.playout > 0:
