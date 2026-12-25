@@ -26,9 +26,11 @@ net = score - their reply + your next play - turn cost. Every move meets the sam
 line shows how far it is behind the top move with the standard error of that gap. It sets
 `--defend 4` when `--defend` is not given.
 
-`--screen N`, `--keep N`: with more than `--keep` moves (default 6), the lookahead plays every move
-for the first `--screen` deals (default 30), then finishes the deals for the best `--keep` only. The
-rest are listed on one line. `--screen 0` plays all the deals for every move.
+`--screen N`, `--keep N`, `--slack X`: with more than `--keep` moves (default 6), the lookahead
+plays every move for the first `--screen` deals (default 30), then finishes the deals for the best
+`--keep`, the top move by value, every 7-tile play, and any move behind the leader by no more than
+`--slack` (default 2) times the error of that gap. The rest are listed on one line. `--slack 0`
+turns off the error rule. `--screen 0` plays all the deals for every move.
 
 `--jobs N`: processes to use (default: one per processor core). Results are the same either way.
 
