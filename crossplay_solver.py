@@ -4,7 +4,7 @@
 Usage: python3 crossplay_solver.py board.txt RACK [--top 15] [--defend N] [--cap N] [--no-swap]
                                    [--final N] [--last-move] [--lookahead N]
                                    [--playout N] [--margin N] [--empty-margin N]
-                                   [--screen N] [--keep N] [--jobs N]
+                                   [--screen N] [--keep N] [--slack X] [--jobs N]
 
 board.txt: 15 lines of 15 chars. '.' = empty, UPPERCASE = tile, lowercase = blank tile.
 RACK: your letters, '?' for a blank. The NWL2023 word list is downloaded from GitHub if missing.
@@ -33,8 +33,11 @@ only part of the solver that looks at my own later turns; the leave value is not
 With --margin, each lookahead line also shows how often I'm ahead after those three turns: an
 average can hide a gamble (a sure 60 now against a next turn that is a bingo only some of the time).
 With more than --keep moves (default 6) it works in two stages: every move plays the first --screen
-deals (default 30), then only the best --keep play the rest. The others are listed on one line with
-their rough net. --screen 0 plays all the deals for every move.
+deals (default 30), then only the best --keep play the rest, along with the top move by value, every
+7-tile play, and any move behind the leader by no more than --slack (default 2) times the error of
+that gap. A bingo swings a lot from deal to deal, so a short pass can't rule one out. The others are
+listed on one line with their rough net. --slack 0 turns off the error rule, and --screen 0 plays all
+the deals for every move.
 --playout N (bag of 1 to 20): after the defense check, play each checked move out to the end of the
 game over N deals. Both sides take their top-scoring play, except that a player empties the bag
 when that costs at most --empty-margin points (default 15), and the end-of-game rule is played out
@@ -848,6 +851,27 @@ def lookahead(board, moves, unseen, words, bag, deals=100, seed=1, start=0):
     return out
 
 
+def screen_keep(nets, moves, keep=6, slack=2.0):
+    """Which moves play on after the lookahead's short pass. `nets` holds each move's net per deal
+    and `moves` is in order of value. Returns the indexes kept, best net first: the best `keep`,
+    the top move by value, every 7-tile play, and any move behind the leader by no more than
+    `slack` standard errors of that gap."""
+    n = len(nets[0])
+    order = sorted(range(len(moves)), key=lambda j: -sum(nets[j]))
+    top = nets[order[0]]
+    kept = []
+    for rank, j in enumerate(order):
+        ok = rank < keep or j == 0 or len(moves[j]["tiles"]) == 7
+        if not ok and slack > 0:
+            d = [x - y for x, y in zip(top, nets[j])]
+            mean = sum(d) / n
+            se = (sum((x - mean) ** 2 for x in d) / max(1, n - 1) / n) ** 0.5
+            ok = mean <= slack * se
+        if ok:
+            kept.append(j)
+    return kept
+
+
 def playout(board, moves, rack, unseen, words, deals=500, empty_margin=15, seed=1, max_turns=40):
     """Play each move out to the end of the game over `deals` deals. Each deal shuffles the unseen
     tiles: the first 7 are the opponent's rack and the rest are the bag, in draw order, so every
@@ -1005,10 +1029,15 @@ def main():
                          "bag of 8 or more; turns on --defend 4 if --defend is not given")
     ap.add_argument("--screen", type=int, default=30,
                     help="with --lookahead on more than --keep moves: play this many deals for "
-                         "every move first, then all the deals for the best --keep only (default "
-                         "30; 0 = all the deals for every move)")
+                         "every move first, then all the deals for the best --keep, the top move "
+                         "by value, every 7-tile play and moves within --slack (default 30; 0 = "
+                         "all the deals for every move)")
     ap.add_argument("--keep", type=int, default=6,
-                    help="moves kept after the --screen pass (default 6)")
+                    help="best moves kept after the --screen pass (default 6); see --slack for "
+                         "the others that are kept")
+    ap.add_argument("--slack", type=float, default=2.0,
+                    help="also keep a move after the --screen pass when it is behind the leader by "
+                         "no more than this many standard errors (default 2; 0 = off)")
     ap.add_argument("--jobs", type=int, default=0,
                     help="processes to use (default: one per processor core; 1 = no extra ones)")
     ap.add_argument("--playout", type=int, default=0,
@@ -1158,9 +1187,13 @@ def main():
             looks = list(zip(rows, lookahead(board, [row[2] for row in rows], unseen, words, bag,
                                              first)))
             dropped = []
-            if screened:  # short pass over every move, then the rest of the deals for the best
-                looks.sort(key=lambda t: -net_of(*t))
-                looks, dropped = looks[:a.keep], looks[a.keep:]
+            if screened:  # short pass over every move, then the rest for the ones kept
+                kept = screen_keep([[row[2]["score"] - row[8] + x[1] - x[0] for x in lk]
+                                    for row, lk in looks], [row[2] for row, _lk in looks],
+                                   a.keep, a.slack)
+                dropped = sorted((looks[j] for j in range(len(looks)) if j not in kept),
+                                 key=lambda t: -net_of(*t))
+                looks = [looks[j] for j in kept]
                 more = lookahead(board, [row[2] for row, _lk in looks], unseen, words, bag, n,
                                  start=first)
                 looks = [(row, lk + x) for (row, lk), x in zip(looks, more)]
