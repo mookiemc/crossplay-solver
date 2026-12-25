@@ -26,6 +26,12 @@ net = score - their reply + your next play - turn cost. Every move meets the sam
 line shows how far it is behind the top move with the standard error of that gap. It sets
 `--defend 4` when `--defend` is not given.
 
+`--screen N`, `--keep N`: with more than `--keep` moves (default 6), the lookahead plays every move
+for the first `--screen` deals (default 30), then finishes the deals for the best `--keep` only. The
+rest are listed on one line. `--screen 0` plays all the deals for every move.
+
+`--jobs N`: processes to use (default: one per processor core). Results are the same either way.
+
 `--playout N` (bag of 1 to 20): after the defense check, each checked move is played out to the end
 of the game over N deals. Both sides take their top-scoring play, except that a player empties the
 bag when that costs at most `--empty-margin` points against their top play (default 15; -1 means
@@ -33,4 +39,4 @@ always take the top score). The end-of-game rule is played out: once the bag is 
 gets one final turn, so the player who empties it gets the last turn. Moves are listed by
 gain = your points from here on - theirs, or, with `--margin` (your score minus theirs now), by
 chance to win. Each line also shows how often you get the last turn. It sets `--defend 8` when
-`--defend` is not given. With the bag at 7, 300 deals on 9 moves take about 90 seconds.
+`--defend` is not given. With the bag at 7, 300 deals on 9 moves take about 90 seconds on one core.
