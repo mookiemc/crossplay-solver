@@ -4,6 +4,7 @@
 Usage: python3 crossplay_solver.py board.txt RACK [--top 15] [--defend N] [--cap N] [--no-swap]
                                    [--final N] [--last-move] [--lookahead N]
                                    [--playout N] [--margin N] [--empty-margin N]
+                                   [--screen N] [--keep N] [--jobs N]
 
 board.txt: 15 lines of 15 chars. '.' = empty, UPPERCASE = tile, lowercase = blank tile.
 RACK: your letters, '?' for a blank. The NWL2023 word list is downloaded from GitHub if missing.
@@ -31,12 +32,17 @@ is behind the top move with the standard error of that gap. Together with --play
 only part of the solver that looks at my own later turns; the leave value is not used in either.
 With --margin, each lookahead line also shows how often I'm ahead after those three turns: an
 average can hide a gamble (a sure 60 now against a next turn that is a bingo only some of the time).
+With more than --keep moves (default 6) it works in two stages: every move plays the first --screen
+deals (default 30), then only the best --keep play the rest. The others are listed on one line with
+their rough net. --screen 0 plays all the deals for every move.
 --playout N (bag of 1 to 20): after the defense check, play each checked move out to the end of the
 game over N deals. Both sides take their top-scoring play, except that a player empties the bag
 when that costs at most --empty-margin points (default 15), and the end-of-game rule is played out
 (once the bag is empty, each player gets one final turn). Moves are listed by gain = my points from
 here on - theirs, or, with --margin (my score minus theirs now), by chance to win. It turns on
 --defend 8 if --defend is not given. It replaces the turn cost, which is rough with a low bag.
+The defense check, lookahead and playout use every processor core (--jobs N sets the number); the
+results don't depend on how many are used.
 """
 import argparse
 from collections import Counter
@@ -170,6 +176,7 @@ def make_solve(S, cache_path=None):
     """Trie + anchors + cross-check sets move generator (Appel-Jacobson style)."""
     N, PREM, tile_score, SWEEP_BONUS, VALUES = S.N, S.PREM, S.tile_score, S.SWEEP_BONUS, S.VALUES
     LM, WM = S.LMUL, S.WMUL
+    fits = {}  # (letters above, letters below) -> letters that make a word between them
 
     def solve(board, rack, words, max_tiles=7, sink=None, best=False):
         """Every legal move, best score first. A blank goes on the square where it costs least, and
@@ -215,7 +222,10 @@ def make_solve(S, cache_path=None):
                     dn = "".join(B[i][c] for i in range(r + 1, dn_r + 1))
                     if up or dn:
                         U, D = up.upper(), dn.upper()
-                        allowed = {ch for ch in LETTERS if U + ch + D in allwords}
+                        allowed = fits.get((U, D))
+                        if allowed is None:
+                            allowed = {ch for ch in LETTERS if U + ch + D in allwords}
+                            fits[(U, D)] = allowed
                         base = sum(tile_score(x) for x in up + dn)
                         cross[c] = (allowed, base, U, D)
                         anchor[c] = True
@@ -751,33 +761,72 @@ def final_play(board, leave, unseen, words, limit=80, seed=1):
     return round(mine / total, 1), round(theirs / total, 1), exact, len(ways) if exact else limit
 
 
+JOBS = 1  # processes to use; main() sets it from --jobs
+_WORK = None
+
+
+def _call(task):
+    return _WORK(*task)
+
+
+def run_tasks(fn, tasks):
+    """[fn(*t) for t in tasks], spread over JOBS processes. The workers are forked, so they share
+    the word tree and return exactly what a single process would."""
+    global _WORK
+    if JOBS > 1 and len(tasks) > 1:
+        import gc
+        import multiprocessing
+        try:
+            _WORK = fn
+            gc.freeze()  # keeps the workers from copying the word tree
+            pool = multiprocessing.get_context("fork").Pool(min(JOBS, len(tasks)))
+        except (ValueError, OSError):  # no fork here: use one process
+            pass
+        else:
+            with pool:
+                return pool.map(_call, tasks, chunksize=1)
+    return [fn(*t) for t in tasks]
+
+
+def _deal_blocks(count, start, stop, size=10):
+    """(item, first deal, last deal + 1) tasks covering deals start..stop for `count` items."""
+    return [(i, lo, min(lo + size, stop)) for i in range(count) for lo in range(start, stop, size)]
+
+
+def _shuffles(unseen, deals, seed):
+    import random
+    rng = random.Random(seed)
+    tiles = sorted(unseen.elements())
+    out = []
+    for _ in range(deals):
+        p = tiles[:]
+        rng.shuffle(p)
+        out.append(p)
+    return out
+
+
 def _on_premium(m):
     return bool(m) and any(PREM[r][c] in WMUL for (r, c) in m["tiles"])
 
 
-def lookahead(board, moves, unseen, words, bag, deals=100, seed=1):
+def lookahead(board, moves, unseen, words, bag, deals=100, seed=1, start=0):
     """Three turns for each move: my move, their top-scoring reply, my top-scoring next play.
     Each deal gives the opponent 7 unseen tiles and me the next tiles of the same shuffle as my
     draw (as many as the move places or swaps), so every move meets the same deals and the gap
-    between two moves is steadier than either number alone.
-    Returns one dict per move: reply and next (averages), reply_prem and next_prem (share of deals
-    where that play covers a 2W/3W), and nets (my next minus their reply, per deal)."""
-    import random
-    rng = random.Random(seed)
-    tiles = sorted(unseen.elements())
-    shuffles = []
-    for _ in range(deals):
-        p = tiles[:]
-        rng.shuffle(p)
-        shuffles.append(p)
-    out = []
+    between two moves is steadier than either number alone. Plays deals start..deals, so a short
+    first pass can be topped up later.
+    Returns one list per move with an entry per deal: (their reply, my next play, whether their
+    reply covers a 2W/3W, whether my next play does)."""
+    shuffles = _shuffles(unseen, deals, seed)
     replies = {}  # for moves that leave the board unchanged (swaps): their reply per deal
-    for m in moves:
+
+    def play(j, lo, hi):
+        m = moves[j]
         k = min(len(m["swap"]) if "swap" in m else len(m["tiles"]), bag)
         b1 = apply_move(board, m)
-        r_tot = n_tot = r_prem = n_prem = 0
-        nets = []
-        for i, p in enumerate(shuffles):
+        out = []
+        for i in range(lo, hi):
+            p = shuffles[i]
             if m["tiles"] or i not in replies:
                 reply = solve(b1, "".join(p[:7]), words, best=True)
                 r = reply[0] if reply else None
@@ -788,14 +837,14 @@ def lookahead(board, moves, unseen, words, bag, deals=100, seed=1):
             nxt = solve(apply_move(b1, r) if r else b1, m["leave"] + "".join(p[7:7 + k]), words,
                         best=True)
             n = nxt[0] if nxt else None
-            rs, ns = (r["score"] if r else 0), (n["score"] if n else 0)
-            r_tot += rs
-            n_tot += ns
-            r_prem += _on_premium(r)
-            n_prem += _on_premium(n)
-            nets.append(ns - rs)
-        out.append(dict(reply=r_tot / deals, next=n_tot / deals, reply_prem=r_prem / deals,
-                        next_prem=n_prem / deals, nets=nets))
+            out.append((r["score"] if r else 0, n["score"] if n else 0,
+                        _on_premium(r), _on_premium(n)))
+        return out
+
+    tasks = _deal_blocks(len(moves), start, deals)
+    out = [[] for _ in moves]
+    for (j, _lo, _hi), part in zip(tasks, run_tasks(play, tasks)):
+        out[j] += part
     return out
 
 
@@ -810,13 +859,7 @@ def playout(board, moves, rack, unseen, words, deals=500, empty_margin=15, seed=
     Returns one dict per move: gains (per deal: my move's score + my later plays - their plays),
     mine and theirs (average later points), last (share of deals where I get the last turn)."""
     import random
-    rng = random.Random(seed)
-    tiles = sorted(unseen.elements())
-    shuffles = []
-    for _ in range(deals):
-        p = tiles[:]
-        rng.shuffle(p)
-        shuffles.append(p)
+    shuffles = _shuffles(unseen, deals, seed)
 
     def used(m):
         return Counter(ch if ch.isupper() else "?" for ch in m["tiles"].values())
@@ -845,10 +888,11 @@ def playout(board, moves, rack, unseen, words, deals=500, empty_margin=15, seed=
                                 short[ch] -= 1
         return m
 
-    out = []
-    for mv in moves:
+    def play(j, lo, hi):
+        mv = moves[j]
         gains, mine_tot, theirs_tot, last = [], 0, 0, 0
-        for i, p in enumerate(shuffles):
+        for i in range(lo, hi):
+            p = shuffles[i]
             b = apply_move(board, mv)
             racks = {"me": Counter(rack.upper()) - (Counter(mv["swap"]) if "swap" in mv
                                                     else used(mv)),
@@ -888,9 +932,15 @@ def playout(board, moves, rack, unseen, words, deals=500, empty_margin=15, seed=
             mine_tot += pts["me"] - mv["score"]
             theirs_tot += pts["them"]
             last += emptier == "me"
-        out.append(dict(gains=gains, mine=mine_tot / deals, theirs=theirs_tot / deals,
-                        last=last / deals))
-    return out
+        return gains, mine_tot, theirs_tot, last
+
+    tasks = _deal_blocks(len(moves), 0, deals)
+    parts = [[] for _ in moves]
+    for (j, _lo, _hi), part in zip(tasks, run_tasks(play, tasks)):
+        parts[j].append(part)
+    return [dict(gains=[g for x in ps for g in x[0]], mine=sum(x[1] for x in ps) / deals,
+                 theirs=sum(x[2] for x in ps) / deals, last=sum(x[3] for x in ps) / deals)
+            for ps in parts]
 
 
 def swap_moves(rack, bag, best=3):
@@ -953,6 +1003,14 @@ def main():
                     help="after the defense check, play each checked move three turns deep over N "
                          "deals (their top reply, then my top next play) and list by net; needs a "
                          "bag of 8 or more; turns on --defend 4 if --defend is not given")
+    ap.add_argument("--screen", type=int, default=30,
+                    help="with --lookahead on more than --keep moves: play this many deals for "
+                         "every move first, then all the deals for the best --keep only (default "
+                         "30; 0 = all the deals for every move)")
+    ap.add_argument("--keep", type=int, default=6,
+                    help="moves kept after the --screen pass (default 6)")
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="processes to use (default: one per processor core; 1 = no extra ones)")
     ap.add_argument("--playout", type=int, default=0,
                     help="after the defense check, play each checked move out to the end of the "
                          "game over N deals and list by average gain (or by chance to win with "
@@ -970,7 +1028,12 @@ def main():
         a.defend = 4
     if a.playout > 0 and not a.defend and not a.last_move:
         a.defend = 8
-    global TRIE_CACHE
+    global TRIE_CACHE, JOBS
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cores = os.cpu_count() or 1
+    JOBS = a.jobs or cores
     TRIE_CACHE = a.words + ".trie.pkl"
     words = load_words(a.words)
     board = load_board(a.board)
@@ -1015,27 +1078,36 @@ def main():
             print("bag is empty: this assumes the opponent still has a final turn. If this play "
                   "ends the game, rerun with --last-move.")
         rows = []
-        cache = None  # every swap leaves the board unchanged, so its reply is computed once
         typical = None
         if a.final > 0 and any(0 < bag <= len(m["tiles"]) for m in pool):
             # what a turn is worth here: the expected top play of a random unseen rack
             typical = expected_threat(board, unseen, words, samples=500, cap=a.cap)[0]
             print("a move that empties the bag: its leave value is replaced by my expected final "
                   f"play minus a typical turn ({typical:.1f})")
-        for m in pool:
+
+        def check(j):
+            m = pool[j]
+            after = apply_move(board, m)
+            threat = expected_threat(after, unseen, words, samples=500, cap=a.cap,
+                                     bag_after=max(0, bag - len(m["tiles"])))
+            if typical is not None and 0 < bag <= len(m["tiles"]):
+                return threat, final_play(after, m["leave"], unseen, words, limit=a.final)
+            return threat, None
+
+        _words_by_len(words)  # built before the workers fork
+        # every swap leaves the board unchanged, so only the first one is checked
+        swaps = [j for j, m in enumerate(pool) if "swap" in m]
+        todo = [j for j in range(len(pool)) if j not in swaps[1:]]
+        checked = dict(zip(todo, run_tasks(check, [(j,) for j in todo])))
+        for j in swaps[1:]:
+            checked[j] = checked[swaps[0]]
+        for j, m in enumerate(pool):
             b_after = max(0, bag - len(m["tiles"]))
-            if "swap" in m and cache:
-                exp, worst, p, exact, p_empty, sweep = cache
-            else:
-                exp, worst, p, exact, p_empty, sweep = expected_threat(
-                    apply_move(board, m), unseen, words, samples=500, cap=a.cap, bag_after=b_after)
-                if "swap" in m:
-                    cache = (exp, worst, p, exact, p_empty, sweep)
+            (exp, worst, p, exact, p_empty, sweep), last_play = checked[j]
             cost = round(p_empty * exp, 1)
             val, fin = m["val"], None
-            if typical is not None and 0 < bag <= len(m["tiles"]):
-                mine, theirs, every, tried = final_play(apply_move(board, m), m["leave"], unseen,
-                                                        words, limit=a.final)
+            if last_play:
+                mine, theirs, every, tried = last_play
                 if every:
                     exp = theirs  # every rack they can hold was tried, so this is not a sample
                 fin = (mine, round(mine - typical, 1), every, tried)
@@ -1077,12 +1149,29 @@ def main():
                   "last turns out")
         elif a.lookahead > 0:
             n = a.lookahead
-            look = lookahead(board, [row[2] for row in rows], unseen, words, bag, n)
+
+
+            def net_of(row, lk):
+                return row[2]["score"] - row[8] + sum(x[1] - x[0] for x in lk) / len(lk)
+            screened = 0 < a.screen < n and len(rows) > a.keep
+            first = a.screen if screened else n
+            looks = list(zip(rows, lookahead(board, [row[2] for row in rows], unseen, words, bag,
+                                             first)))
+            dropped = []
+            if screened:  # short pass over every move, then the rest of the deals for the best
+                looks.sort(key=lambda t: -net_of(*t))
+                looks, dropped = looks[:a.keep], looks[a.keep:]
+                more = lookahead(board, [row[2] for row, _lk in looks], unseen, words, bag, n,
+                                 start=first)
+                looks = [(row, lk + x) for (row, lk), x in zip(looks, more)]
             table = []
-            for row, lk in zip(rows, look):
+            for row, lk in looks:
                 m, cost = row[2], row[8]
-                nets = [m["score"] + x - cost for x in lk["nets"]]
-                table.append((sum(nets) / n, m, lk, nets, cost))
+                nets = [m["score"] + x[1] - x[0] - cost for x in lk]
+                avg = [sum(col) / n for col in zip(*lk)]
+                table.append((sum(nets) / n, m, dict(
+                    reply=avg[0], next=avg[1], reply_prem=avg[2], next_prem=avg[3],
+                    nets=[x[1] - x[0] for x in lk]), nets, cost))
             table.sort(key=lambda t: -t[0])
             top_nets = table[0][3]
             print(f"\nlookahead, {n} deals (the same deals for every move): net = score - their top "
@@ -1107,6 +1196,10 @@ def main():
                       f"leave {m['leave'] or '-':<7} | their reply {lk['reply']:.1f} "
                       f"(on 2W/3W {lk['reply_prem']:.0%}) | my next {lk['next']:.1f} "
                       f"(on 2W/3W {lk['next_prem']:.0%}){tc}{ahead} | {gap}")
+            if dropped:
+                print(f"dropped after the first {first} deals (rough net): " + ", ".join(
+                    f"{row[2]['word']} {row[2]['score']} {net_of(row, lk):.1f}"
+                    for row, lk in dropped))
         if a.playout > 0 and not 0 < bag <= 20:
             print(f"\nplayout skipped: it needs a bag of 1 to 20 (the bag holds {bag})")
         elif a.playout > 0:
